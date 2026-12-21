@@ -1,140 +1,100 @@
 #!/bin/bash
 set -euo pipefail
 
-print_step()      { echo -e "\033[32m[+]\033[0m $1"; }
-prompt_default()  { read -rp "$1 [$2]: " answer; echo "${answer:-$2}"; }
-confirm_or_exit() { read -rp "$1 [y/N]: " answer; [[ "${answer,,}" =~ ^y ]] || { echo "Aborted."; exit 1; }; }
+# ---------- helpers ----------
+print_step()     { printf '\033[32m[+]\033[0m %s\n' "$*"; }
+warn()           { printf '\033[33m[!]\033[0m %s\n' "$*" >&2; }
+die()            { echo "Error: $*" >&2; exit 1; }
+prompt_default() { local answer; read -rp "$1 [$2]: " answer; echo "${answer:-$2}"; }
+confirm_or_die() { local answer; read -rp "$1 [y/N]: " answer; [[ ${answer,,} == y* ]] || die "Aborted."; }
+require_match()  { [[ $2 =~ $1 ]] || die "Invalid $3: $2"; }   # $1=regex $2=value $3=label
 
-ensure_running_as_root() { [[ $EUID -eq 0 ]] || { echo "Please run as root."; exit 1; }; }
-detect_firmware()        { [[ -d /sys/firmware/efi ]] && echo UEFI || echo BIOS; }
-
-select_disk() {
-  echo "Available disks:" >&2
-  mapfile -t available_disks < <(lsblk -dno NAME,SIZE,TYPE | awk '$3=="disk" && $1!~/loop|ram/ {print $1, $2}')
-  ((${#available_disks[@]})) || { echo "No disks detected." >&2; exit 1; }
-
-  local max_name_length=0 max_size_length=0
-  for disk_entry in "${available_disks[@]}"; do
-    local disk_name="${disk_entry%% *}" disk_size="${disk_entry#* }"
-    (( ${#disk_name} > max_name_length )) && max_name_length=${#disk_name}
-    (( ${#disk_size} > max_size_length )) && max_size_length=${#disk_size}
-  done
-
-  for disk_entry in "${available_disks[@]}"; do
-    local disk_name="${disk_entry%% *}" disk_size="${disk_entry#* }"
-    local disk_path="/dev/$disk_name"
-    local partition_type disk_model
-    partition_type=$(lsblk -dn -o PTTYPE "$disk_path")
-    disk_model=$(fdisk -l "$disk_path" 2>/dev/null | awk -F: '/Disk model/ {gsub(/^ +/,"",$2); print $2}')
-    printf "  %-${max_name_length}s  %-${max_size_length}s (%s)\n" \
-      "$disk_name" "$disk_size" "${disk_model:-$partition_type}" >&2
-  done
-
-  local disk_name; disk_name=$(prompt_default "Choose a disk" "${available_disks[0]%% *}")
-  [[ -b "/dev/$disk_name" ]] || { echo "Invalid disk." >&2; exit 1; }
-  echo "/dev/$disk_name"
-}
-
-# finds a subdirectory of $1 matching $2 case-insensitively, or exits
-find_matching_subdirectory() {
-  local matched_name; matched_name=$(find "$1" -maxdepth 1 -iname "$2" -printf '%f' | head -n1)
-  [[ -n "$matched_name" ]] || { echo "Invalid option: $2" >&2; exit 1; }
-  echo "$matched_name"
-}
-
-select_timezone() {
-  local zoneinfo_root=/usr/share/zoneinfo continent city
-  echo "Available continents:" >&2
-  echo "Africa  America  Antarctica  Asia  Atlantic  Australia  Europe  Mexico  Pacific  US" >&2
-  continent=$(find_matching_subdirectory "$zoneinfo_root" "$(prompt_default "Continent" "America")")
-  ls "$zoneinfo_root/$continent" >&2
-  city=$(find_matching_subdirectory "$zoneinfo_root/$continent" "$(prompt_default "City" "$(ls "$zoneinfo_root/$continent" | shuf -n1)")")
-  echo "$continent/$city"
-}
-
-read_confirmed_password() {
-  local label="$1" password password_confirmation
+read_confirmed_password() {   # $1=variable to fill, $2=label
+  local -n password_target=$1; local confirmation
   while true; do
-    read -rsp "$label: " password; echo >&2
-    read -rsp "Confirm $label: " password_confirmation; echo >&2
-    [[ -n "$password" && "$password" == "$password_confirmation" ]] && break || echo "Mismatch, try again." >&2
+    read -rsp "$2: " password_target; echo
+    read -rsp "Confirm $2: " confirmation; echo
+    [[ -n $password_target && $password_target == "$confirmation" ]] && return
+    echo "Empty or mismatched, try again."
   done
-  echo "$password"
 }
 
-# partitions, formats and mounts $1=disk $2=firmware; sets BOOT_PARTITION/ROOT_PARTITION/HOME_PARTITION
-prepare_disk_partitions() {
-  local disk="$1" firmware="$2" disk_basename disk_size_gb boot_size root_size partition_prefix=""
-  disk_basename=$(basename "$disk")
-  disk_size_gb=$(( $(< "/sys/block/$disk_basename/size") * $(< "/sys/block/$disk_basename/queue/hw_sector_size") / 1024**3 ))
-  if   ((disk_size_gb < 20));  then boot_size=0.5 root_size=4
-  elif ((disk_size_gb < 40));  then boot_size=1   root_size=8
-  elif ((disk_size_gb < 100)); then boot_size=1   root_size=20
-  else                              boot_size=1   root_size=30
-  fi
+# ---------- questions (each one fills a global) ----------
+select_disk() {
+  local live_source live_disks disks names choice
+  live_source=$(findmnt -rno SOURCE /run/artix/bootmnt || true)
+  # every physical disk in the live medium's parent chain (partition, dm or loop -> disk)
+  live_disks=" $(lsblk -nsro NAME,TYPE "$live_source" 2>/dev/null | awk '$2=="disk" {printf "%s ", $1}' || true)"
 
-  for partition_name in $(lsblk -ln -o NAME "$disk" | tail -n +2); do
-    mountpoint -q "/dev/$partition_name" 2>/dev/null && umount "/dev/$partition_name"
+  mapfile -t disks < <(lsblk -dno NAME,SIZE,PTTYPE,MODEL,TYPE |
+    awk -v live="$live_disks" '$NF=="disk" && $1!~/^(loop|ram|zram)/ && !index(live, " " $1 " ") {$NF=""; print}')
+  ((${#disks[@]})) || die "No disks detected."
+  echo "Available disks:"; printf '  %s\n' "${disks[@]}"
+
+  names=("${disks[@]%% *}")
+  choice=$(prompt_default "Choose a disk" "${names[0]}")
+  [[ " ${names[*]} " == *" $choice "* ]] || die "Invalid disk: $choice"
+  DISK=/dev/$choice
+  [[ $live_disks != " " ]] || confirm_or_die "Live medium not identified. Is $DISK definitely NOT the installer USB?"
+}
+
+match_entry() {   # $1=directory $2=label $3=default -> prints the real (case-corrected) entry name
+  local typed; typed=$(prompt_default "$2" "$3")
+  find "$1" -mindepth 1 -maxdepth 1 -iname "$typed" -printf '%f\n' -quit | grep . || die "Invalid $2: $typed"
+}
+
+select_timezone() {   # walks into nested zones too (America/Argentina/Buenos_Aires)
+  local zone_root=/usr/share/zoneinfo current label=Region default=America entry
+  current=$zone_root
+  echo "Available regions:"; find "$current" -mindepth 1 -maxdepth 1 -type d -printf '%f  '; echo
+  while true; do
+    entry=$(match_entry "$current" "$label" "$default")
+    current+=/$entry
+    [[ -d $current ]] || break
+    ls "$current" | column
+    label=City default=$(find "$current" -mindepth 1 -maxdepth 1 ! -type d -printf '%f\n' | shuf -n1)
+  done
+  [[ $(head -c4 "$current") == TZif ]] || die "Not a timezone: ${current#"$zone_root"/}"
+  TIMEZONE=${current#"$zone_root"/}
+}
+
+# ---------- disk ----------
+prepare_disk() {   # partitions, formats and mounts $DISK; sets *_PARTITION
+  local disk_gb boot_size=1G root_gb=30 table_type boot_type boot_flag="" prefix=""
+  disk_gb=$(( $(blockdev --getsize64 "$DISK") >> 30 ))
+  ((disk_gb < 100)) && root_gb=20
+  ((disk_gb < 40))  && root_gb=8
+  ((disk_gb < 20))  && boot_size=512M root_gb=4
+  ((root_gb < 20))  && warn "Small disk: root will only be ${root_gb}G; expect to run low on space."
+  if [[ $FIRMWARE == UEFI ]]; then table_type=gpt boot_type=U; else table_type=dos boot_type=L boot_flag=",*"; fi
+
+  umount -R /mnt 2>/dev/null || true
+  for device_path in $(lsblk -lnpo PATH "$DISK"); do
+    umount "$device_path" 2>/dev/null || swapoff "$device_path" 2>/dev/null || true
+  done
+  [[ -z $(lsblk -nlo MOUNTPOINTS "$DISK") ]] || die "$DISK is still in use (mounted or swap); release it first."
+  wipefs -af "$DISK" >/dev/null
+
+  # sfdisk types: U=EFI System, L=Linux (83 on dos, Linux filesystem on gpt); "*"=bootable (BIOS only)
+  sfdisk --quiet --wipe always --wipe-partitions always "$DISK" <<EOF
+label: $table_type
+,$boot_size,$boot_type$boot_flag
+,${root_gb}G,L
+,,L
+EOF
+  blockdev --rereadpt "$DISK" 2>/dev/null || true
+  udevadm settle
+
+  [[ $DISK == *[0-9] ]] && prefix=p   # nvme0n1p1, mmcblk0p1
+  BOOT_PARTITION=${DISK}${prefix}1 ROOT_PARTITION=${DISK}${prefix}2 HOME_PARTITION=${DISK}${prefix}3
+  for partition in "$BOOT_PARTITION" "$ROOT_PARTITION" "$HOME_PARTITION"; do
+    for _ in {1..30}; do [[ -b $partition ]] && continue 2; sleep 0.5; done
+    die "Partition $partition never appeared."
   done
 
-  if [[ "$firmware" == UEFI ]]; then
-    fdisk "$disk" <<EOF
-g
-n
-1
-
-+${boot_size}G
-t
-1
-n
-2
-
-+${root_size}G
-n
-3
-
-
-w
-EOF
-  else
-    fdisk "$disk" <<EOF
-o
-n
-p
-1
-
-+${boot_size}G
-n
-p
-2
-
-+${root_size}G
-n
-p
-3
-
-
-w
-EOF
-  fi
-  udevadm settle; sleep 2
-
-  [[ "$disk" =~ (nvme|mmcblk) ]] && partition_prefix="p"
-  BOOT_PARTITION="${disk}${partition_prefix}1"
-  ROOT_PARTITION="${disk}${partition_prefix}2"
-  HOME_PARTITION="${disk}${partition_prefix}3"
-
-  local attempts_remaining=30
-  for partition_path in "$BOOT_PARTITION" "$ROOT_PARTITION" "$HOME_PARTITION"; do
-    until [[ -b "$partition_path" || $attempts_remaining -eq 0 ]]; do
-      sleep 1; ((attempts_remaining--))
-    done
-    [[ -b "$partition_path" ]] || { echo "Partition $partition_path never appeared." >&2; exit 1; }
-  done
-
-  if [[ "$firmware" == UEFI ]]; then mkfs.fat -F32 "$BOOT_PARTITION"; else mkfs.ext4 -F "$BOOT_PARTITION"; fi
-  mkfs.ext4 -F "$ROOT_PARTITION"
-  mkfs.ext4 -F "$HOME_PARTITION"
+  if [[ $FIRMWARE == UEFI ]]; then mkfs.fat -F32 "$BOOT_PARTITION" >/dev/null; else mkfs.ext4 -qF "$BOOT_PARTITION"; fi
+  mkfs.ext4 -qF "$ROOT_PARTITION"
+  mkfs.ext4 -qF "$HOME_PARTITION"
 
   mount "$ROOT_PARTITION" /mnt
   mkdir -p /mnt/boot /mnt/home
@@ -142,72 +102,102 @@ EOF
   mount "$HOME_PARTITION" /mnt/home
 }
 
+# ---------- system ----------
 install_base_packages() {
-  local firmware="$1"
-  local packages=(base base-devel runit elogind-runit linux linux-firmware neovim networkmanager networkmanager-runit grub git)
-  [[ "$firmware" == UEFI ]] && packages+=(efibootmgr)
+  local packages=(base base-devel runit elogind-runit dbus-runit linux linux-firmware neovim sudo
+                  networkmanager networkmanager-runit grub git)
+  [[ $FIRMWARE == UEFI ]] && packages+=(efibootmgr)
+  case $(grep -m1 vendor_id /proc/cpuinfo) in
+    *Intel*) packages+=(intel-ucode) ;;
+    *AMD*)   packages+=(amd-ucode) ;;
+  esac
   basestrap /mnt "${packages[@]}"
-  fstabgen -U /mnt >> /mnt/etc/fstab
+  fstabgen -U /mnt > /mnt/etc/fstab
 }
 
-configure_system() {
-  local firmware="$1" timezone="$2" hostname="$3" username="$4" disk="$5" root_password="$6" user_password="$7"
-  artix-chroot /mnt /bin/bash <<EOF
-set -e
+configure_system() {   # runs inside the new system; values arrive as arguments, never interpolated
+  artix-chroot /mnt /bin/bash -s -- "$FIRMWARE" "$TIMEZONE" "$NEW_HOSTNAME" "$NEW_USERNAME" "$DISK" <<'EOF'
+set -euo pipefail
+firmware=$1 timezone=$2 hostname=$3 username=$4 disk=$5
+
 ln -sf "/usr/share/zoneinfo/$timezone" /etc/localtime
-hwclock --systohc
+hwclock --systohc || true
 sed -i 's/^#en_US.UTF-8 UTF-8/en_US.UTF-8 UTF-8/' /etc/locale.gen
 locale-gen
 echo "LANG=en_US.UTF-8" > /etc/locale.conf
+
 echo "$hostname" > /etc/hostname
-cat >> /etc/hosts <<HOSTS
-127.0.0.1 localhost
-::1 localhost
-127.0.1.1 $hostname.localdomain $hostname
-HOSTS
+printf '127.0.0.1 localhost\n::1 localhost\n127.0.1.1 %s.localdomain %s\n' "$hostname" "$hostname" > /etc/hosts
+
 useradd -m -G wheel "$username"
-sed -i 's/^# %wheel ALL=(ALL:ALL) ALL/%wheel ALL=(ALL:ALL) ALL/' /etc/sudoers
-ln -sf /etc/runit/sv/NetworkManager /etc/runit/runsvdir/default/NetworkManager
-if [[ "$firmware" == UEFI ]]; then
-  grub-install --target=x86_64-efi --efi-directory=/boot --bootloader-id=GRUB
+echo '%wheel ALL=(ALL:ALL) ALL' > /etc/sudoers.d/10-wheel
+chmod 440 /etc/sudoers.d/10-wheel
+visudo -cf /etc/sudoers.d/10-wheel
+
+for service in dbus elogind NetworkManager; do
+  [[ -d /etc/runit/sv/$service ]] || { echo "Missing runit service: $service" >&2; exit 1; }
+  ln -sfn "/etc/runit/sv/$service" "/etc/runit/runsvdir/default/$service"
+done
+
+if [[ $firmware == UEFI ]]; then
+  grub-install --target=x86_64-efi --efi-directory=/boot --bootloader-id=GRUB --removable   # must work: firmware fallback path
+  grub-install --target=x86_64-efi --efi-directory=/boot --bootloader-id=GRUB \
+    || echo "Warning: NVRAM boot entry not created; the fallback loader will be used." >&2
 else
   grub-install --target=i386-pc "$disk"
 fi
 grub-mkconfig -o /boot/grub/grub.cfg
-echo "root:$root_password" | chpasswd
-echo "$username:$user_password" | chpasswd
-history -c
 EOF
+  printf 'root:%s\n%s:%s\n' "$ROOT_PASSWORD" "$NEW_USERNAME" "$USER_PASSWORD" | artix-chroot /mnt chpasswd
+  unset ROOT_PASSWORD USER_PASSWORD
 }
 
-main() {
-  ensure_running_as_root
-  local firmware disk timezone hostname username root_password user_password
+verify_bootable() {   # refuse to say "success" for a system that cannot boot
+  [[ -s /mnt/boot/vmlinuz-linux && -s /mnt/boot/initramfs-linux.img ]] || die "Kernel or initramfs missing in /boot."
+  grep -q menuentry /mnt/boot/grub/grub.cfg                            || die "grub.cfg has no boot entries."
+  if [[ $FIRMWARE == UEFI ]]; then
+    [[ -f /mnt/boot/EFI/BOOT/BOOTX64.EFI ]]                            || die "UEFI fallback loader missing."
+  else
+    grep -aq GRUB < <(head -c 512 "$DISK")                             || die "GRUB not found in the MBR."
+  fi
+}
 
-  firmware=$(detect_firmware)
-  echo "DarkArtix Installer v0.1"
-  echo "Firmware: $firmware"
+# ---------- main ----------
+main() {
+  [[ $EUID -eq 0 ]] || die "Please run as root."
+  [[ -d /sys/firmware/efi ]] && FIRMWARE=UEFI || FIRMWARE=BIOS
+  echo "DarkArtix Installer v0.4"
+  echo "Firmware: $FIRMWARE"
 
   print_step "Choosing a disk"
-  disk=$(select_disk)
-  confirm_or_exit "This will erase all data on $disk. Continue?"
+  select_disk
+  confirm_or_die "This will erase all data on $DISK. Continue?"
 
   print_step "Setting the region"
-  timezone=$(select_timezone)
+  select_timezone
 
   print_step "Hostname and username"
-  hostname=$(prompt_default "Hostname" "artix")
-  username=$(prompt_default "Username" "user")
+  NEW_HOSTNAME=$(prompt_default "Hostname" "artix")
+  NEW_USERNAME=$(prompt_default "Username" "user")
+  require_match '^[A-Za-z0-9][A-Za-z0-9-]{0,62}$' "$NEW_HOSTNAME" hostname
+  require_match '^[a-z_][a-z0-9_-]{0,31}$'        "$NEW_USERNAME" username
 
   print_step "Passwords"
-  root_password=$(read_confirmed_password "Root password")
-  user_password=$(read_confirmed_password "Password for $username")
+  read_confirmed_password ROOT_PASSWORD "Root password"
+  read_confirmed_password USER_PASSWORD "Password for $NEW_USERNAME"
 
-  prepare_disk_partitions "$disk" "$firmware"
-  install_base_packages "$firmware"
-  configure_system "$firmware" "$timezone" "$hostname" "$username" "$disk" "$root_password" "$user_password"
+  print_step "Partitioning $DISK"
+  prepare_disk
 
-  unset root_password user_password
+  print_step "Installing base system"
+  install_base_packages
+
+  print_step "Configuring system"
+  configure_system
+
+  print_step "Verifying boot setup"
+  verify_bootable
+  umount -R /mnt
   print_step "Installation complete. Please reboot and remove the installation media."
 }
 
