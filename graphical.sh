@@ -31,12 +31,13 @@ install_graphical_packages() {
 build_suckless_repo() {
   local name=$1 url=$2 user_home=$3 uid=$4 gid=$5
   local src_dir=$user_home/.config/$name
-  local host_dir=$TARGET_ROOT${src_dir#/}
+  local host_dir=${TARGET_ROOT%/}$src_dir
 
   if [[ ! -d "$host_dir/.git" ]]; then
     install -d -o "$uid" -g "$gid" "$(dirname "$host_dir")"
     run_in_target su -s /bin/bash "$TARGET_USER" -c "git clone --depth 1 --quiet '$url' '$src_dir'"
   fi
+  [[ -d $host_dir ]] || die "Resolved host dir does not exist: $host_dir"
   if [[ $name == dmenu ]]; then
     for cfg in "$host_dir/config.def.h" "$host_dir/config.h"; do
       [[ -f $cfg ]] && sed -i 's/static int topbar = 1;/static int topbar = 0;/' "$cfg"
@@ -48,10 +49,11 @@ build_suckless_repo() {
 
 install_dotfiles() {
   local user_home=$1 uid=$2 gid=$3
-  local host_home=$TARGET_ROOT${user_home#/}
+  local host_home=${TARGET_ROOT%/}$user_home
   local xinitrc=$REPO_ROOT/Files/xinitrc
 
-  [[ -f $xinitrc ]] || die "Missing $xinitrc"
+  [[ -d $host_home ]] || die "Resolved host home does not exist: $host_home"
+  [[ -f $xinitrc ]]   || die "Missing $xinitrc"
   install -d -o "$uid" -g "$gid" "$host_home/.config"
   install -m 644 -o "$uid" -g "$gid" "$xinitrc" "$host_home/.xinitrc"
 

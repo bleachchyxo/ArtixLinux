@@ -144,7 +144,7 @@ EOF
 
 install_base_system() {
   local pkgs=(base runit elogind-runit dbus-runit linux linux-firmware sudo
-              networkmanager networkmanager-runit grub)
+              networkmanager networkmanager-runit openntpd grub)
   [[ $INSTALL_GRAPHICAL == false ]] && pkgs+=(neovim git)
   [[ $FIRMWARE == UEFI ]] && pkgs+=(efibootmgr)
   case $(grep -m1 vendor_id /proc/cpuinfo) in
@@ -180,6 +180,7 @@ for svc in dbus elogind NetworkManager; do
   [[ -d /etc/runit/sv/$svc ]] || { printf 'Missing service: %s\n' "$svc" >&2; exit 1; }
   ln -sfn "/etc/runit/sv/$svc" "/etc/runit/runsvdir/default/$svc"
 done
+[[ -d /etc/runit/sv/openntpd ]] && ln -sfn /etc/runit/sv/openntpd /etc/runit/runsvdir/default/openntpd
 
 if [[ $firmware == UEFI ]]; then
   grub-install --target=x86_64-efi --efi-directory=/boot --bootloader-id=GRUB --removable
@@ -209,6 +210,9 @@ verify_bootable() {
     [[ -f "$MOUNT_ROOT/boot/EFI/BOOT/BOOTX64.EFI" ]] || die "Missing UEFI fallback loader."
   else
     [[ $(od -An -tx1 -j510 -N2 "$DISK" | tr -d ' \n') == 55aa ]] || die "Missing MBR boot signature."
+  fi
+  if [[ $INSTALL_GRAPHICAL == true ]]; then
+    [[ -s "$MOUNT_ROOT/home/$NEW_USERNAME/.xinitrc" ]] || die "Target user's .xinitrc missing after graphical install."
   fi
 }
 
