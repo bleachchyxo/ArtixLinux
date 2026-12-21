@@ -43,16 +43,21 @@ match_entry() {   # $1=directory $2=label $3=default -> prints the real (case-co
   find "$1" -mindepth 1 -maxdepth 1 -iname "$typed" -printf '%f\n' -quit | grep . || die "Invalid $2: $typed"
 }
 
-select_timezone() {   # walks into nested zones too (America/Argentina/Buenos_Aires)
-  local zone_root=/usr/share/zoneinfo current label=Region default=America entry
-  current=$zone_root
-  echo "Available regions:"; find "$current" -mindepth 1 -maxdepth 1 -type d -printf '%f  '; echo
+select_timezone() {   # continents only at the top level, then walks nested zones (America/Argentina/Buenos_Aires)
+  local zone_root=/usr/share/zoneinfo regions=() region current entry
+  for region in Africa America Antarctica Arctic Asia Atlantic Australia Europe Indian Pacific; do
+    if [[ -d $zone_root/$region ]]; then regions+=("$region"); fi
+  done
+  echo "Available regions:"; printf '%s\n' "${regions[@]}" | column
+
+  region=$(match_entry "$zone_root" Region America)
+  [[ " ${regions[*]} " == *" $region "* ]] || die "Invalid region: $region"
+  current=$zone_root/$region
   while true; do
-    entry=$(match_entry "$current" "$label" "$default")
+    ls "$current" | column
+    entry=$(match_entry "$current" City "$(find "$current" -mindepth 1 -maxdepth 1 ! -type d -printf '%f\n' | shuf -n1)")
     current+=/$entry
     [[ -d $current ]] || break
-    ls "$current" | column
-    label=City default=$(find "$current" -mindepth 1 -maxdepth 1 ! -type d -printf '%f\n' | shuf -n1)
   done
   [[ $(head -c4 "$current") == TZif ]] || die "Not a timezone: ${current#"$zone_root"/}"
   TIMEZONE=${current#"$zone_root"/}
